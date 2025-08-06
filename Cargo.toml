@@ -1,0 +1,9 @@
+[package]
+name = "blob_arena"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "0.13.2", features = ["flac", "wav"] }
+rand = "0.8.5"
+
