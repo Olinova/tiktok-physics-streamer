@@ -6,74 +6,76 @@ mod simulation;
 mod network;
 mod events;
 mod effects;
-mod match_manager; // Import the new module
+mod match_manager;
 
 // --- Constants ---
-const ARENA_WIDTH: f32 = 800.0;
-const ARENA_HEIGHT: f32 = 800.0;
+// Mobile portrait resolution for TikTok Live
+const ARENA_WIDTH: f32 = 720.0;
+const ARENA_HEIGHT: f32 = 1280.0;
 const BLOB_RADIUS: f32 = 25.0;
 const SWORD_LENGTH: f32 = 60.0;
 const SWORD_WIDTH: f32 = 10.0;
 
 // --- Resources (Global State) ---
-
 #[derive(Resource)]
 pub struct MatchIntensity {
     pub multiplier: f32,
     pub meter: f32,
 }
-
 impl Default for MatchIntensity {
-    fn default() -> Self {
-        MatchIntensity { multiplier: 1.0, meter: 0.0 }
-    }
+    fn default() -> Self { MatchIntensity { multiplier: 1.0, meter: 0.0 } }
 }
-
 #[derive(Resource, Default)]
-pub struct HitStop {
-    pub frames_remaining: u32,
-}
-
-// NEW: Resource to track the state of the match
+pub struct HitStop { pub frames_remaining: u32, }
 #[derive(Resource, Default)]
-pub struct MatchState {
-    pub living_blobs: u32,
-    pub is_sudden_death: bool,
-}
+pub struct MatchState { pub living_blobs: u32, pub is_sudden_death: bool, }
 
 // --- Events ---
-
-// NEW: Event triggered when a blob is knocked out
 #[derive(Event)]
 pub struct KnockOutEvent {
     pub victim: Entity,
     pub attacker: Option<Entity>,
 }
 
-// --- Components (Entity Data) ---
+#[derive(Event)]
+pub struct SpawnParticlesEvent {
+    pub position: Vec2,
+    pub color: Color,
+    pub amount: u32,
+    pub intensity: f32,
+    pub direction: Vec2,
+}
 
+// --- Components (Entity Data) ---
 #[derive(Component)]
 pub struct BlobBody;
 
 #[derive(Component)]
+pub struct BlobVisuals;
+
+#[derive(Component)]
 pub struct Blob {
     pub id: u32,
-    pub weight: f32, // W
-    pub accumulated_damage: f32, // P
+    pub weight: f32,
+    pub accumulated_damage: f32,
     pub color: Color,
 }
 
-// NEW: Tracks scores
 #[derive(Component)]
-pub struct Score {
-    pub kos: u32,
-}
+pub struct Score { pub kos: u32, }
 
-// NEW: Tracks the last entity that dealt damage/knockback
+// Prevents rapid multi-hits
+#[derive(Component)]
+pub struct HitCooldown { pub timer: f32 }
+
+// Avoid repeated parry triggers between the same swords
+#[derive(Component)]
+pub struct ParryCooldown { pub timer: f32 }
+
 #[derive(Component)]
 pub struct LastHitBy {
     pub attacker: Entity,
-    pub timer: f32, // Time elapsed since the hit
+    pub timer: f32,
 }
 
 #[derive(Component)]
@@ -81,27 +83,37 @@ pub struct SwordSensor;
 
 #[derive(Component)]
 pub struct Sword {
-    pub base_knockback: f32, // B
-    pub knockback_scaling: f32, // S
+    pub base_knockback: f32,
+    pub knockback_scaling: f32,
     pub spin_speed: f32,
     pub is_super_charged: bool,
 }
 
+// Restored AI State Machine
 #[derive(Component)]
 pub struct BlobAI {
     pub aggression: f32,
+    pub state: AIState,
+    pub timer: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AIState {
+    Charging,
+    Strafing,
 }
 
 #[derive(Component)]
 pub struct ArenaCamera;
-
-// NEW: Marker for the area outside the arena
 #[derive(Component)]
 pub struct KillZone;
-
-// NEW: Marker for the UI text showing accumulated damage
 #[derive(Component)]
 pub struct DamageText;
+
+#[derive(Component)]
+pub struct Particle {
+    pub lifetime: f32,
+}
 
 
 // --- Application Entry Point ---
@@ -115,32 +127,30 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Project Blob Arena".into(),
-                // Increased window size to accommodate KOs
-                resolution: (ARENA_WIDTH + 200.0, ARENA_HEIGHT + 200.0).into(),
+                title: "Project Blob Arena - High Octane Chaos".into(),
+                resolution: (ARENA_WIDTH, ARENA_HEIGHT).into(),
                 ..default()
             }),
             ..default()
         }))
         .add_plugins(RapierPhysicsPlugin::<NoUserData>::pixels_per_meter(100.0))
-        // Basic physics configuration
+        // Ensure Rapier respects Transform changes (for spinning swords, etc.)
         .insert_resource(RapierConfiguration {
-            physics_pipeline_active: true,
             gravity: Vec2::ZERO,
-            timestep_mode: TimestepMode::Fixed { dt: 1.0 / 60.0, substeps: 1 },
-            force_update_from_transform_changes: false,
+            physics_pipeline_active: true,
             query_pipeline_active: true,
+            timestep_mode: TimestepMode::Fixed { dt: 1.0 / 60.0, substeps: 1 },
+            force_update_from_transform_changes: true,
             scaled_shape_subdivision: 1,
         })
 
-        // Initialize Resources
+        // Initialize Resources & Events
         .init_resource::<MatchIntensity>()
         .init_resource::<HitStop>()
         .init_resource::<effects::Screenshake>()
         .init_resource::<MatchState>()
-
-        // Register Events
         .add_event::<KnockOutEvent>()
+        .add_event::<SpawnParticlesEvent>()
 
         // Startup Systems
         .add_systems(Startup, (
@@ -152,31 +162,36 @@ fn main() {
             }
         ).chain())
 
-        // Core Update Systems (Run every frame)
+        // Core Update Systems
         .add_systems(Update, (
             network::process_audience_events,
             simulation::update_intensity_system,
             simulation::update_sword_visuals,
-            simulation::update_damage_text, // NEW: Visualize damage
+            simulation::update_damage_text,
             effects::apply_screenshake,
-            match_manager::match_flow_system, // Manage Sudden Death
+            effects::apply_squash_and_stretch,
+            effects::handle_particle_spawns,
+            effects::update_particles,
+            match_manager::match_flow_system,
         ))
 
         // Physics Systems (FixedUpdate)
         .add_systems(FixedUpdate, (
             physics::manage_hit_stop,
             
-            // Systems that run only if the physics pipeline is active
             (
                 simulation::rotate_swords,
-                simulation::blob_ai_system,
+                simulation::blob_ai_state_machine,
+                simulation::blob_ai_movement,
                 physics::collision_detection_system,
-                match_manager::update_last_hit_timer, // NEW: Manage LastHitBy expiry
-            ).chain().run_if(physics_pipeline_active),
+                match_manager::update_last_hit_timer,
+                match_manager::update_hit_cooldowns,
+                match_manager::update_parry_cooldowns,
+            ).run_if(physics_pipeline_active),
 
-            // Elimination systems run after physics, regardless of Hit Stop
             (
                 match_manager::kill_zone_system,
+                match_manager::out_of_bounds_ko_system,
                 match_manager::handle_ko_events,
             ).chain()
         ).chain())

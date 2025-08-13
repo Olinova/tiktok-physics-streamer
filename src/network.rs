@@ -24,7 +24,7 @@ pub fn start_network_listener(runtime_handle: &Handle, mut commands: Commands) {
                 return;
             }
         };
-        println!("Listening for audience events on 127.0.0.1:7878");
+        println!("📡 Listening for audience events on 127.0.0.1:7878");
 
         loop {
             if let Ok((socket, addr)) = listener.accept().await {
@@ -60,9 +60,9 @@ pub fn process_audience_events(
         match event {
             AudienceEvent::BoostIntensity { amount } => {
                 intensity.meter += amount;
-                println!("Audience: Boosted intensity by {}", amount);
+                println!("📣 Audience: Boosted intensity by {}", amount);
             }
-            _ => println!("Received event: {:?}", event),
+            _ => println!("📣 Received event: {:?}", event),
         }
     }
 }
