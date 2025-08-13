@@ -31,6 +31,16 @@ pub struct HitStop { pub frames_remaining: u32, }
 #[derive(Resource, Default)]
 pub struct MatchState { pub living_blobs: u32, pub is_sudden_death: bool, }
 
+#[derive(Resource)]
+pub struct ClassSpawnConfig {
+    pub standard: u32,
+    pub bruiser: u32,
+    pub skirmisher: u32,
+}
+impl Default for ClassSpawnConfig {
+    fn default() -> Self { Self { standard: 0, bruiser: 6, skirmisher: 6 } }
+}
+
 // --- Events ---
 #[derive(Event)]
 pub struct KnockOutEvent {
@@ -45,6 +55,13 @@ pub struct SpawnParticlesEvent {
     pub amount: u32,
     pub intensity: f32,
     pub direction: Vec2,
+}
+
+#[derive(Event)]
+pub struct SpawnBlobRequest {
+    pub class: BlobClass,
+    pub position: Vec2,
+    pub name: Option<String>,
 }
 
 // --- Components (Entity Data) ---
@@ -88,6 +105,7 @@ pub struct Sword {
     pub knockback_scaling: f32,
     pub spin_speed: f32,
     pub is_super_charged: bool,
+    pub speed_multiplier: f32,
 }
 
 // Restored AI State Machine
@@ -116,6 +134,13 @@ pub struct DamageText;
 #[derive(Component)]
 pub struct Particle {
     pub lifetime: f32,
+}
+
+#[derive(Component, Clone, Copy, Debug)]
+pub enum BlobClass {
+    Standard,
+    Bruiser,
+    Skirmisher,
 }
 
 // --- Audio Assets ---
@@ -169,8 +194,10 @@ fn main() {
         .init_resource::<HitStop>()
         .init_resource::<effects::Screenshake>()
         .init_resource::<MatchState>()
+        .init_resource::<ClassSpawnConfig>()
         .add_event::<KnockOutEvent>()
         .add_event::<SpawnParticlesEvent>()
+        .add_event::<SpawnBlobRequest>()
 
         // Startup Systems
         .add_systems(Startup, (
@@ -189,6 +216,7 @@ fn main() {
             simulation::update_intensity_system,
             simulation::update_sword_visuals,
             simulation::update_damage_text,
+            simulation::handle_spawn_requests,
             effects::apply_screenshake,
             effects::apply_squash_and_stretch,
             effects::handle_particle_spawns,

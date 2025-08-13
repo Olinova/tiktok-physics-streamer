@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use bevy_rapier2d::prelude::*;
 use bevy::audio::{AudioSourceBundle, PlaybackSettings, Volume};
 use rand::Rng;
-use crate::{Blob, BlobBody, Sword, SwordSensor, MatchIntensity, HitStop, effects::Screenshake, LastHitBy, SpawnParticlesEvent, HitCooldown, SoundAssets};
+use crate::{Blob, BlobBody, Sword, SwordSensor, MatchIntensity, HitStop, effects::Screenshake, LastHitBy, SpawnParticlesEvent, HitCooldown, SoundAssets, BlobClass};
 
 // Physics Tuning Parameters
 const PARRY_MULTIPLIER: f32 = 2.5;
@@ -56,6 +56,7 @@ pub fn collision_detection_system(
     mut blob_data_query: Query<(&mut Blob, &mut ExternalImpulse, &mut Velocity, &Transform, Option<&mut HitCooldown>)>,
     mut sword_data_query: Query<&mut Sword>,
     parent_query: Query<&Parent>,
+    class_query: Query<&BlobClass>,
     mut intensity: ResMut<MatchIntensity>,
     mut hit_stop: ResMut<HitStop>,
     mut screenshake: ResMut<Screenshake>,
@@ -74,6 +75,7 @@ pub fn collision_detection_system(
                     &mut blob_data_query,
                     &mut sword_data_query,
                     &parent_query,
+                    &class_query,
                     &mut intensity,
                     &mut hit_stop,
                     &mut screenshake,
@@ -90,6 +92,7 @@ pub fn collision_detection_system(
                     &mut sword_data_query,
                     &mut blob_data_query,
                     &parent_query,
+                    &class_query,
                     &mut intensity,
                     &mut hit_stop,
                     &mut screenshake,
@@ -132,6 +135,7 @@ fn handle_sword_hit(
     blob_data_query: &mut Query<(&mut Blob, &mut ExternalImpulse, &mut Velocity, &Transform, Option<&mut HitCooldown>)>,
     sword_data_query: &mut Query<&mut Sword>,
     parent_query: &Query<&Parent>,
+    class_query: &Query<&BlobClass>,
     intensity: &mut ResMut<MatchIntensity>,
     hit_stop: &mut ResMut<HitStop>,
     screenshake: &mut ResMut<Screenshake>,
@@ -157,7 +161,7 @@ fn handle_sword_hit(
     if let Some(cd) = target_cd_opt.as_ref() { if cd.timer > 0.0 { return; } }
 
     // 4. Calculate Knockback
-    let (knockback_force, is_critical) = calculate_knockback(&attacker_sword, &target_blob, intensity);
+    let (mut knockback_force, is_critical) = calculate_knockback(&attacker_sword, &target_blob, intensity);
 
     // 5. Determine Direction
     let mut direction = (target_transform.translation.truncate() - attacker_transform.translation.truncate()).normalize_or_zero();
@@ -165,6 +169,13 @@ fn handle_sword_hit(
 
     // 6. Apply Impulse (The Payoff) — add slight forward launch to feel like a slice
     // Stronger impulse; ensure a minimum so hits always move targets
+    // Reduce knockback delivered by skirmisher attackers to keep them in
+    if let Ok(attacker_blob_parent) = parent_query.get(sword_rotator_entity) {
+        let attacker_blob_entity = attacker_blob_parent.get();
+        if let Ok(class) = class_query.get(attacker_blob_entity) {
+            if matches!(class, BlobClass::Skirmisher) { knockback_force *= 0.6; }
+        }
+    }
     let hit_impulse_mag = ((knockback_force / 5.0).max(MIN_HIT_IMPULSE)).min(MAX_LAUNCH_IMPULSE) * 1.1;
     target_impulse.impulse = direction * hit_impulse_mag;
     // Also set velocity to ensure visible launch
@@ -230,6 +241,16 @@ fn handle_sword_hit(
     if attacker_sword.is_super_charged {
         attacker_sword.is_super_charged = false;
     }
+
+    // 10. Skirmisher on-hit attack speed stacking
+    if let Ok(attacker_blob_parent_comp) = parent_query.get(sword_rotator_entity) {
+        let attacker_blob_entity = attacker_blob_parent_comp.get();
+        if let Ok(class) = class_query.get(attacker_blob_entity) {
+            if matches!(class, BlobClass::Skirmisher) {
+                attacker_sword.speed_multiplier = (attacker_sword.speed_multiplier * 1.05).min(5.0);
+            }
+        }
+    }
 }
 
 // The Perfect Parry Implementation
@@ -240,6 +261,7 @@ fn handle_parry(
     sword_data_query: &mut Query<&mut Sword>,
     blob_data_query: &mut Query<(&mut Blob, &mut ExternalImpulse, &mut Velocity, &Transform, Option<&mut HitCooldown>)>,
     parent_query: &Query<&Parent>,
+    class_query: &Query<&BlobClass>,
     intensity: &mut ResMut<MatchIntensity>,
     hit_stop: &mut ResMut<HitStop>,
     screenshake: &mut ResMut<Screenshake>,
@@ -272,15 +294,19 @@ fn handle_parry(
 
     let blob_data = blob_data_query.get_many_mut([blob1_entity, blob2_entity]);
     if let Ok([blob1_data_ok, blob2_data_ok]) = blob_data {
-        let (_, mut impulse1, mut vel1, transform1, _) = blob1_data_ok;
-        let (_, mut impulse2, mut vel2, transform2, _) = blob2_data_ok;
+        let (blob1, mut impulse1, mut vel1, transform1, _) = blob1_data_ok;
+        let (blob2, mut impulse2, mut vel2, transform2, _) = blob2_data_ok;
         let pos1 = transform1.translation.truncate();
         let pos2 = transform2.translation.truncate();
         
         let direction = (pos2 - pos1).normalize_or_zero();
 
         // Apply opposing forces (scaled)
-        let force = (PARRY_RECOIL_FORCE * 1.5 * intensity.multiplier).min(MAX_PARRY_IMPULSE);
+        let mut force = (PARRY_RECOIL_FORCE * 1.4 * intensity.multiplier).min(MAX_PARRY_IMPULSE);
+        // Reduce parry knockback for skirmishers to let them "stick"
+        let skirmisher_reduction = 0.4; // 60% less knockback when skirmisher is involved
+        if let Ok(class1) = class_query.get(blob1_entity) { if matches!(class1, BlobClass::Skirmisher) { force *= skirmisher_reduction; } }
+        if let Ok(class2) = class_query.get(blob2_entity) { if matches!(class2, BlobClass::Skirmisher) { force *= skirmisher_reduction; } }
         // Push each blob directly away from the other (world-space)
         impulse1.impulse = -direction * force;
         impulse2.impulse = direction * force;

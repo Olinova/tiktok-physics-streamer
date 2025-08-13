@@ -6,8 +6,9 @@ use rand::Rng;
 use crate::{
     ARENA_WIDTH, ARENA_HEIGHT, BLOB_RADIUS, SWORD_LENGTH, SWORD_WIDTH,
     Blob, BlobBody, Sword, SwordSensor, BlobAI, AIState, MatchIntensity, MatchState,
-    Score, KillZone, DamageText, BlobVisuals, ArenaWall
+    Score, KillZone, DamageText, BlobVisuals, ArenaWall, BlobClass, ClassSpawnConfig
 };
+use crate::SpawnBlobRequest;
  
 
 // More aggressive AI movement
@@ -84,20 +85,42 @@ pub fn spawn_blobs(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     asset_server: Res<AssetServer>,
+    class_config: Res<ClassSpawnConfig>,
 ) {
     let mut rng = rand::thread_rng();
     let colors = [Color::RED, Color::GREEN, Color::BLUE, Color::YELLOW, Color::PURPLE, Color::CYAN];
-    let num_blobs = 10;
+    let num_blobs = class_config.standard + class_config.bruiser + class_config.skirmisher;
     match_state.living_blobs = num_blobs;
 
     let text_style = TextStyle { font: Handle::default(), font_size: 18.0, color: Color::WHITE };
+
+    // Compose the class roster
+    let mut class_roster: Vec<BlobClass> = Vec::with_capacity(num_blobs as usize);
+    class_roster.extend(std::iter::repeat(BlobClass::Standard).take(class_config.standard as usize));
+    class_roster.extend(std::iter::repeat(BlobClass::Bruiser).take(class_config.bruiser as usize));
+    class_roster.extend(std::iter::repeat(BlobClass::Skirmisher).take(class_config.skirmisher as usize));
 
     for i in 0..num_blobs {
         let x = rng.gen_range(-ARENA_WIDTH / 3.0..ARENA_WIDTH / 3.0);
         let y = rng.gen_range(-ARENA_HEIGHT / 3.0..ARENA_HEIGHT / 3.0);
         let color = colors[i as usize % colors.len()];
-        let weight = rng.gen_range(80.0..120.0);
+        let class = class_roster[i as usize];
+        let (weight, spin_min, spin_max, tint) = match class {
+            BlobClass::Standard => (rng.gen_range(80.0..120.0), 6.0, 9.0, None),
+            BlobClass::Bruiser => (rng.gen_range(140.0..180.0), 4.0, 6.0, Some(Color::rgb(0.85, 0.85, 0.95))),
+            BlobClass::Skirmisher => (rng.gen_range(60.0..80.0), 9.0, 12.0, Some(Color::rgb(0.95, 0.95, 1.0))),
+        };
+        // Per-class visuals/physics sizes
+        let blob_radius = match class { BlobClass::Bruiser => BLOB_RADIUS * 1.5, _ => BLOB_RADIUS };
+        let sword_width = match class { BlobClass::Bruiser => SWORD_WIDTH * 3.0, _ => SWORD_WIDTH };
+        let sword_length = match class { BlobClass::Bruiser => SWORD_LENGTH * 1.5, BlobClass::Skirmisher => SWORD_LENGTH * 0.5, _ => SWORD_LENGTH };
         let mass = weight / 100.0;
+        // Per-class material properties for stickiness
+        let (lin_damp, friction_coeff, restitution_coeff) = match class {
+            BlobClass::Skirmisher => (3.0, 0.6, 0.3),
+            BlobClass::Bruiser => (1.2, 0.5, 0.4),
+            BlobClass::Standard => (1.5, 0.4, 0.6),
+        };
         let initial_velocity = Vec2::new(rng.gen_range(-50.0..50.0), rng.gen_range(-50.0..50.0));
 
         // 1. Spawn the main Blob Entity (The Physics Body)
@@ -106,19 +129,24 @@ pub fn spawn_blobs(
         let blob_id = commands.spawn(TransformBundle::from_transform(Transform::from_xyz(x, y, 1.0))).id();
         // Insert in smaller chunks to satisfy Bundle tuple limits
         commands.entity(blob_id).insert((VisibilityBundle::default(), RigidBody::Dynamic));
-        commands.entity(blob_id).insert((Collider::ball(BLOB_RADIUS), Damping { linear_damping: 1.5, angular_damping: 6.0 }));
-        commands.entity(blob_id).insert((Friction::coefficient(0.4), Restitution::coefficient(0.6)));
+        commands.entity(blob_id).insert((Collider::ball(blob_radius), Damping { linear_damping: lin_damp, angular_damping: 6.0 }));
+        commands.entity(blob_id).insert((Friction::coefficient(friction_coeff), Restitution::coefficient(restitution_coeff)));
         commands.entity(blob_id).insert((ExternalForce::default(), ExternalImpulse::default()));
         commands.entity(blob_id).insert((Velocity::linear(initial_velocity), AdditionalMassProperties::Mass(mass)));
         commands.entity(blob_id).insert((Ccd::enabled(), CollisionGroups::new(Group::GROUP_2, Group::ALL)));
         // Enable collision events so we can play wall/blob impact sounds
         commands.entity(blob_id).insert(ActiveEvents::COLLISION_EVENTS);
-        commands.entity(blob_id).insert((Blob { id: i as u32 + 1, weight, accumulated_damage: 0.0, color }, Score { kos: 0 }, BlobBody));
+        commands.entity(blob_id).insert((Blob { id: i as u32 + 1, weight, accumulated_damage: 0.0, color }, Score { kos: 0 }, BlobBody, class));
         commands.entity(blob_id).insert(BlobAI { aggression: rng.gen_range(1.2..1.6), state: AIState::Charging, timer: rng.gen_range(0.8..1.6) });
 
         // 1.5 Spawn circular visuals (child) using a 2D mesh circle
-        let mesh = meshes.add(Mesh::from(Circle::new(BLOB_RADIUS)));
-        let mat = materials.add(ColorMaterial::from(color));
+        let mesh = meshes.add(Mesh::from(Circle::new(blob_radius)));
+        let mat = if let Some(t) = tint { materials.add(ColorMaterial::from(Color::rgba(
+            (color.r() * t.r()).clamp(0.0, 1.0),
+            (color.g() * t.g()).clamp(0.0, 1.0),
+            (color.b() * t.b()).clamp(0.0, 1.0),
+            color.a()
+        ))) } else { materials.add(ColorMaterial::from(color)) };
         commands.spawn((
             MaterialMesh2dBundle {
                 mesh: Mesh2dHandle(mesh),
@@ -136,25 +164,26 @@ pub fn spawn_blobs(
             TransformBundle::from_transform(Transform::from_xyz(0.0, 0.0, 0.1)),
              VisibilityBundle::default(),
              RigidBody::KinematicVelocityBased,
-            Sword {
-                base_knockback: SWORD_BASE_KNOCKBACK,
+             Sword {
+                base_knockback: match class { BlobClass::Bruiser => SWORD_BASE_KNOCKBACK * 1.2, BlobClass::Skirmisher => SWORD_BASE_KNOCKBACK * 0.9, _ => SWORD_BASE_KNOCKBACK },
                 knockback_scaling: SWORD_KNOCKBACK_SCALING,
-                 spin_speed: rng.gen_range(6.0..9.0) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 },
+                 spin_speed: rng.gen_range(spin_min..spin_max) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 },
                 is_super_charged: false,
+                speed_multiplier: 1.0,
             },
         )).with_children(|parent| {
             // 3a. Visible sword blade (texture-based, same size/position)
             parent.spawn(SpriteBundle {
                 texture: asset_server.load("sprites/sword.png"),
-                sprite: Sprite { custom_size: Some(Vec2::new(SWORD_WIDTH, SWORD_LENGTH)), ..default() },
-                transform: Transform::from_xyz(0.0, BLOB_RADIUS + SWORD_LENGTH / 2.0, 0.0),
+                sprite: Sprite { custom_size: Some(Vec2::new(sword_width, sword_length)), ..default() },
+                transform: Transform::from_xyz(0.0, blob_radius + sword_length / 2.0, 0.0),
                 ..default()
             });
 
             // 3b. Invisible sensor collider (separate entity, no sprite)
              parent.spawn((
-                TransformBundle::from_transform(Transform::from_xyz(0.0, BLOB_RADIUS + SWORD_LENGTH / 2.0, 0.0)),
-                Collider::cuboid(SWORD_WIDTH / 2.0, SWORD_LENGTH / 2.0),
+                TransformBundle::from_transform(Transform::from_xyz(0.0, blob_radius + sword_length / 2.0, 0.0)),
+                Collider::cuboid(sword_width / 2.0, sword_length / 2.0),
                  ActiveCollisionTypes::all(),
                 Sensor,
                 ActiveEvents::COLLISION_EVENTS,
@@ -252,7 +281,7 @@ pub fn blob_ai_movement(
 // (The following systems remain the same, logs from user input removed)
 pub fn rotate_swords(time: Res<Time>, mut query: Query<(&mut Transform, &Sword)>) {
     for (mut transform, sword) in query.iter_mut() {
-        transform.rotate_z(sword.spin_speed * time.delta_seconds());
+        transform.rotate_z(sword.spin_speed * sword.speed_multiplier * time.delta_seconds());
     }
 }
 
@@ -297,6 +326,93 @@ pub fn update_damage_text(
                 text.sections[0].style.color = Color::rgb(1.0, 1.0 - damage_factor, 1.0 - damage_factor);
             }
         }
+    }
+}
+// Handle single-blob spawn requests (from network/events)
+pub fn handle_spawn_requests(
+    mut commands: Commands,
+    mut events: EventReader<SpawnBlobRequest>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    asset_server: Res<AssetServer>,
+    mut match_state: ResMut<MatchState>,
+) {
+    for ev in events.read() {
+        // Reuse spawn logic with basic defaults
+        let class = ev.class;
+        let position = ev.position;
+        let name = ev.name.clone();
+
+        // Visual color by class
+        let base_color = match class {
+            BlobClass::Standard => Color::GREEN,
+            BlobClass::Bruiser => Color::ORANGE_RED,
+            BlobClass::Skirmisher => Color::CYAN,
+        };
+        let (weight, spin_min, spin_max) = match class {
+            BlobClass::Standard => (100.0, 6.0, 9.0),
+            BlobClass::Bruiser => (160.0, 4.0, 6.0),
+            BlobClass::Skirmisher => (70.0, 9.0, 12.0),
+        };
+        let mass = weight / 100.0;
+
+        let blob_id = commands.spawn(TransformBundle::from_transform(Transform::from_xyz(position.x, position.y, 1.0))).id();
+        commands.entity(blob_id).insert((VisibilityBundle::default(), RigidBody::Dynamic));
+        let blob_radius = match class { BlobClass::Bruiser => BLOB_RADIUS * 1.5, _ => BLOB_RADIUS };
+        let sword_width = match class { BlobClass::Bruiser => SWORD_WIDTH * 3.0, _ => SWORD_WIDTH };
+        let sword_length = match class { BlobClass::Bruiser => SWORD_LENGTH * 1.5, BlobClass::Skirmisher => SWORD_LENGTH * 0.5, _ => SWORD_LENGTH };
+        commands.entity(blob_id).insert((Collider::ball(blob_radius), Damping { linear_damping: 1.5, angular_damping: 6.0 }));
+        commands.entity(blob_id).insert((Friction::coefficient(0.4), Restitution::coefficient(0.6)));
+        commands.entity(blob_id).insert((ExternalForce::default(), ExternalImpulse::default()));
+        commands.entity(blob_id).insert((Velocity::linear(Vec2::ZERO), AdditionalMassProperties::Mass(mass)));
+        commands.entity(blob_id).insert((Ccd::enabled(), CollisionGroups::new(Group::GROUP_2, Group::ALL), ActiveEvents::COLLISION_EVENTS));
+        commands.entity(blob_id).insert((Blob { id: 0, weight, accumulated_damage: 0.0, color: base_color }, Score { kos: 0 }, BlobBody, class));
+        commands.entity(blob_id).insert(BlobAI { aggression: 1.4, state: AIState::Charging, timer: 1.0 });
+
+        let mesh = meshes.add(Mesh::from(Circle::new(blob_radius)));
+        let mat = materials.add(ColorMaterial::from(base_color));
+        commands.spawn((
+            MaterialMesh2dBundle { mesh: Mesh2dHandle(mesh), material: mat, transform: Transform::from_xyz(0.0, 0.0, 0.0), ..default() },
+            BlobVisuals,
+        )).set_parent(blob_id);
+
+        commands.spawn((
+            TransformBundle::from_transform(Transform::from_xyz(0.0, 0.0, 0.1)),
+            VisibilityBundle::default(),
+            RigidBody::KinematicVelocityBased,
+            Sword {
+                base_knockback: match class { BlobClass::Bruiser => SWORD_BASE_KNOCKBACK * 1.2, BlobClass::Skirmisher => SWORD_BASE_KNOCKBACK * 0.9, _ => SWORD_BASE_KNOCKBACK },
+                knockback_scaling: SWORD_KNOCKBACK_SCALING,
+                spin_speed: ((spin_min + spin_max) * 0.5) * if rand::random::<bool>() { 1.0 } else { -1.0 },
+                is_super_charged: false,
+                speed_multiplier: 1.0,
+            },
+        )).with_children(|parent| {
+            parent.spawn(SpriteBundle {
+                texture: asset_server.load("sprites/sword.png"),
+                sprite: Sprite { custom_size: Some(Vec2::new(SWORD_WIDTH, SWORD_LENGTH)), ..default() },
+                transform: Transform::from_xyz(0.0, blob_radius + sword_length / 2.0, 0.0),
+                ..default()
+            });
+            parent.spawn((
+                TransformBundle::from_transform(Transform::from_xyz(0.0, blob_radius + sword_length / 2.0, 0.0)),
+                Collider::cuboid(sword_width / 2.0, sword_length / 2.0),
+                ActiveCollisionTypes::all(),
+                Sensor,
+                ActiveEvents::COLLISION_EVENTS,
+                SwordSensor,
+            ));
+        }).set_parent(blob_id);
+
+        // Optional: name tag
+        if let Some(name) = name.clone() {
+            commands.spawn((
+                Text2dBundle { text: Text::from_section(name, TextStyle { font: Handle::default(), font_size: 16.0, color: Color::WHITE }), transform: Transform::from_xyz(0.0, BLOB_RADIUS + 34.0, 0.6), ..default() },
+                DamageText,
+            )).set_parent(blob_id);
+        }
+
+        match_state.living_blobs += 1;
     }
 }
 

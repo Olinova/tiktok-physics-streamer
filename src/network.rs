@@ -5,7 +5,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::runtime::Handle;
 use crate::events::AudienceEvent;
-use crate::MatchIntensity;
+use crate::{MatchIntensity, BlobClass, SpawnBlobRequest};
+ 
 
 #[derive(Resource)]
 pub struct AudienceEventReceiver(pub mpsc::Receiver<AudienceEvent>);
@@ -54,6 +55,7 @@ pub fn start_network_listener(runtime_handle: &Handle, mut commands: Commands) {
 pub fn process_audience_events(
     mut receiver: ResMut<AudienceEventReceiver>,
     mut intensity: ResMut<MatchIntensity>,
+    spawn_events: EventWriter<SpawnBlobRequest>,
 ) {
     // Non-blocking read from the channel
     while let Ok(event) = receiver.0.try_recv() {
@@ -62,7 +64,21 @@ pub fn process_audience_events(
                 intensity.meter += amount;
                 println!("📣 Audience: Boosted intensity by {}", amount);
             }
+            AudienceEvent::GrantShield { .. } => {
+                // Placeholder for future defensive buff
+            }
+            AudienceEvent::ArenaEvent { .. } => {
+                // Placeholder for future arena hazards
+            }
+            // In the future, map events like follows/gifts into spawns here, e.g.:
+            // AudienceEvent::Follow { user } => spawn_events.send(SpawnBlobRequest { class: BlobClass::Standard, position: Vec2::ZERO, name: Some(user) }),
             _ => println!("📣 Received event: {:?}", event),
         }
     }
+}
+
+// Public API for spawning a blob of a given class at a position
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_blob_with_class(mut event_writer: EventWriter<SpawnBlobRequest>, class: BlobClass, position: Vec2, name: Option<String>) {
+    event_writer.send(SpawnBlobRequest { class, position, name });
 }
