@@ -1,7 +1,8 @@
 use bevy::prelude::*;
 use bevy_rapier2d::prelude::*;
+use bevy::audio::{AudioSourceBundle, PlaybackSettings, Volume};
 use rand::Rng;
-use crate::{Blob, BlobBody, Sword, SwordSensor, MatchIntensity, HitStop, effects::Screenshake, LastHitBy, SpawnParticlesEvent, HitCooldown};
+use crate::{Blob, BlobBody, Sword, SwordSensor, MatchIntensity, HitStop, effects::Screenshake, LastHitBy, SpawnParticlesEvent, HitCooldown, SoundAssets};
 
 // Physics Tuning Parameters
 const PARRY_MULTIPLIER: f32 = 2.5;
@@ -59,6 +60,8 @@ pub fn collision_detection_system(
     mut hit_stop: ResMut<HitStop>,
     mut screenshake: ResMut<Screenshake>,
     mut particle_events: EventWriter<SpawnParticlesEvent>,
+    audio_assets: Option<Res<SoundAssets>>,
+    mut audio_commands: Commands,
 ) {
     // Helper to process a pair from the collision stream
     let mut process_pair = |e1: Entity, e2: Entity| {
@@ -76,6 +79,8 @@ pub fn collision_detection_system(
                     &mut screenshake,
                     &mut commands,
                     &mut particle_events,
+                    audio_assets.as_ref(),
+                    &mut audio_commands,
                 );
             },
             InteractionType::SwordParry(sword1_sensor, sword2_sensor) => {
@@ -89,6 +94,8 @@ pub fn collision_detection_system(
                     &mut hit_stop,
                     &mut screenshake,
                     &mut particle_events,
+                    audio_assets.as_ref(),
+                    &mut audio_commands,
                 );
             },
             InteractionType::Other => (),
@@ -130,6 +137,8 @@ fn handle_sword_hit(
     screenshake: &mut ResMut<Screenshake>,
     commands: &mut Commands,
     particle_events: &mut EventWriter<SpawnParticlesEvent>,
+    audio_assets: Option<&Res<SoundAssets>>,
+    audio_cmds: &mut Commands,
 ) {
     // 1. Traverse the hierarchy & 2. Self-Hit Prevention
     let Ok((_, sword_rotator_parent_comp)) = sword_sensor_query.get(sword_sensor) else { return; };
@@ -198,6 +207,20 @@ fn handle_sword_hit(
         direction: direction,
     });
 
+    // 8.6 Play a random slime impact sound
+    if let Some(assets) = audio_assets {
+        if !assets.slime_impacts.is_empty() {
+            let mut rng = rand::thread_rng();
+            let idx = rng.gen_range(0..assets.slime_impacts.len());
+            let handle = assets.slime_impacts[idx].clone();
+            // Spawn an audio entity with default one-shot settings (auto-despawn)
+            audio_cmds.spawn((AudioSourceBundle {
+                source: handle,
+                settings: PlaybackSettings::DESPAWN.with_volume(Volume::new(0.25)),
+            },));
+        }
+    }
+
     if is_critical { screenshake.add_trauma(0.2); }
 
     // 9. Consume the charge
@@ -218,6 +241,8 @@ fn handle_parry(
     hit_stop: &mut ResMut<HitStop>,
     screenshake: &mut ResMut<Screenshake>,
     particle_events: &mut EventWriter<SpawnParticlesEvent>,
+    audio_assets: Option<&Res<SoundAssets>>,
+    audio_cmds: &mut Commands,
 ) {
     // ... (Hierarchy traversal remains the same) ...
     let Ok((_, parent1_comp)) = sword_sensor_query.get(sword1_sensor) else { return; };
@@ -274,6 +299,16 @@ fn handle_parry(
     hit_stop.frames_remaining = 0;
     intensity.meter += PARRY_INTENSITY_BOOST;
     screenshake.add_trauma(0.9);
+
+    // Parry sound with random pitch
+    if let Some(assets) = audio_assets {
+        let mut rng = rand::thread_rng();
+        let pitch = rng.gen_range(0.85..1.25);
+        audio_cmds.spawn((AudioSourceBundle {
+            source: assets.parry.clone(),
+            settings: PlaybackSettings::DESPAWN.with_speed(pitch).with_volume(Volume::new(0.6)),
+        },));
+    }
 }
 
 pub fn manage_hit_stop(

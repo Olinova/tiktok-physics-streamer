@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use bevy::audio::AudioSource;
 use bevy_rapier2d::prelude::*;
 
 mod physics;
@@ -108,11 +109,30 @@ pub struct ArenaCamera;
 #[derive(Component)]
 pub struct KillZone;
 #[derive(Component)]
+pub struct ArenaWall;
+#[derive(Component)]
 pub struct DamageText;
 
 #[derive(Component)]
 pub struct Particle {
     pub lifetime: f32,
+}
+
+// --- Audio Assets ---
+#[derive(Resource)]
+pub struct SoundAssets {
+    pub slime_impacts: Vec<Handle<AudioSource>>, // slimeimpact1-12.wav
+    pub parry: Handle<AudioSource>,              // parry.wav
+}
+
+fn load_sound_assets(mut commands: Commands, asset_server: Res<AssetServer>) {
+    let mut slime_impacts = Vec::new();
+    for i in 1..=12 {
+        let path = format!("sounds/impact/slimeimpact{}.wav", i);
+        slime_impacts.push(asset_server.load(path));
+    }
+    let parry = asset_server.load("sounds/impact/parry.wav");
+    commands.insert_resource(SoundAssets { slime_impacts, parry });
 }
 
 
@@ -154,6 +174,7 @@ fn main() {
 
         // Startup Systems
         .add_systems(Startup, (
+            load_sound_assets,
             setup_camera,
             simulation::spawn_arena,
             simulation::spawn_blobs,
@@ -183,6 +204,7 @@ fn main() {
                 simulation::rotate_swords,
                 simulation::blob_ai_state_machine,
                 simulation::blob_ai_movement,
+                simulation::update_blob_collision_groups,
                 physics::collision_detection_system,
                 match_manager::update_last_hit_timer,
                 match_manager::update_hit_cooldowns,

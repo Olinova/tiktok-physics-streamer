@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use bevy_rapier2d::prelude::*;
 use crate::{
     ARENA_WIDTH, ARENA_HEIGHT,
-    BlobBody, MatchState, MatchIntensity, KnockOutEvent, LastHitBy, Score, KillZone, HitCooldown, ParryCooldown,
+    BlobBody, Blob, MatchState, MatchIntensity, KnockOutEvent, LastHitBy, Score, KillZone, HitCooldown, ParryCooldown, SpawnParticlesEvent,
 };
 use crate::effects::Screenshake;
 
@@ -89,10 +89,31 @@ pub fn handle_ko_events(
     mut score_query: Query<&mut Score>,
     // Reliable existence check
     existing_blobs: Query<(), With<BlobBody>>,
+    // For dopamine particles at KO position
+    blob_info: Query<(&Blob, &GlobalTransform), With<BlobBody>>,
+    mut particle_events: EventWriter<SpawnParticlesEvent>,
 ) {
     for event in ko_events.read() {
         // Ensure the entity still exists (crucial when dealing with potential duplicate events)
         if existing_blobs.get(event.victim).is_ok() {
+            // Capture position and color BEFORE despawn for particle burst
+            let (pos, color, damage) = if let Ok((blob, gt)) = blob_info.get(event.victim) {
+                (gt.translation().truncate(), blob.color, blob.accumulated_damage)
+            } else {
+                (Vec2::ZERO, Color::WHITE, 0.0)
+            };
+
+            // KO particle burst (radial)
+            let amount = (20.0 + damage * 0.4).clamp(40.0, 200.0) as u32;
+            let intensity_value = (300.0 + damage * 5.0).clamp(300.0, 1200.0);
+            particle_events.send(SpawnParticlesEvent {
+                position: pos,
+                color,
+                amount,
+                intensity: intensity_value,
+                direction: Vec2::ZERO,
+            });
+
             commands.entity(event.victim).despawn_recursive();
             
             if match_state.living_blobs > 0 {

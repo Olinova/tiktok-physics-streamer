@@ -6,15 +6,17 @@ use rand::Rng;
 use crate::{
     ARENA_WIDTH, ARENA_HEIGHT, BLOB_RADIUS, SWORD_LENGTH, SWORD_WIDTH,
     Blob, BlobBody, Sword, SwordSensor, BlobAI, AIState, MatchIntensity, MatchState,
-    Score, KillZone, DamageText, BlobVisuals
+    Score, KillZone, DamageText, BlobVisuals, ArenaWall
 };
+ 
 
-// Balanced movement and knockback (5x faster pull toward action)
-const BLOB_MOVE_FORCE_CHARGE: f32 = 80000.0;
-const BLOB_MOVE_FORCE_STRAFE: f32 = 40000.0;
+// More aggressive AI movement
+const BLOB_MOVE_FORCE_CHARGE: f32 = 120000.0;
+const BLOB_MOVE_FORCE_STRAFE: f32 = 60000.0;
 
 const SWORD_BASE_KNOCKBACK: f32 = 300.0;
 const SWORD_KNOCKBACK_SCALING: f32 = 8.0;
+const ELIMINATION_DAMAGE_THRESHOLD: f32 = 200.0;
 
 // Fixed: Uses correct Bevy Bundles for stable initialization
 pub fn spawn_arena(mut commands: Commands) {
@@ -39,6 +41,10 @@ pub fn spawn_arena(mut commands: Commands) {
             TransformBundle::from_transform(Transform::from_xyz(x, y, 0.0)),
             RigidBody::Fixed,
             Collider::cuboid(width / 2.0, height / 2.0),
+            // Walls collide only with low-damage blobs (GROUP_2)
+            CollisionGroups::new(Group::GROUP_1, Group::GROUP_2),
+            ActiveEvents::COLLISION_EVENTS,
+            ArenaWall,
         ));
     };
 
@@ -77,10 +83,11 @@ pub fn spawn_blobs(
     mut match_state: ResMut<MatchState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    asset_server: Res<AssetServer>,
 ) {
     let mut rng = rand::thread_rng();
     let colors = [Color::RED, Color::GREEN, Color::BLUE, Color::YELLOW, Color::PURPLE, Color::CYAN];
-    let num_blobs = 20;
+    let num_blobs = 10;
     match_state.living_blobs = num_blobs;
 
     let text_style = TextStyle { font: Handle::default(), font_size: 18.0, color: Color::WHITE };
@@ -97,23 +104,17 @@ pub fn spawn_blobs(
         // We use TransformBundle and VisibilityBundle for the parent container.
         // Spawn minimum valid bundle, then insert components to avoid Bundle trait errors
         let blob_id = commands.spawn(TransformBundle::from_transform(Transform::from_xyz(x, y, 1.0))).id();
-        commands.entity(blob_id).insert((
-            VisibilityBundle::default(),
-            RigidBody::Dynamic,
-            Collider::ball(BLOB_RADIUS),
-            Damping { linear_damping: 1.5, angular_damping: 6.0 },
-            Friction::coefficient(0.4),
-            Restitution::coefficient(0.6),
-            ExternalForce::default(),
-            ExternalImpulse::default(),
-            Velocity::linear(initial_velocity),
-            AdditionalMassProperties::Mass(mass),
-            Ccd::enabled(),
-            Blob { id: i as u32 + 1, weight, accumulated_damage: 0.0, color },
-            Score { kos: 0 },
-            BlobBody,
-            BlobAI { aggression: rng.gen_range(0.7..1.0), state: AIState::Charging, timer: rng.gen_range(0.5..1.5) },
-        ));
+        // Insert in smaller chunks to satisfy Bundle tuple limits
+        commands.entity(blob_id).insert((VisibilityBundle::default(), RigidBody::Dynamic));
+        commands.entity(blob_id).insert((Collider::ball(BLOB_RADIUS), Damping { linear_damping: 1.5, angular_damping: 6.0 }));
+        commands.entity(blob_id).insert((Friction::coefficient(0.4), Restitution::coefficient(0.6)));
+        commands.entity(blob_id).insert((ExternalForce::default(), ExternalImpulse::default()));
+        commands.entity(blob_id).insert((Velocity::linear(initial_velocity), AdditionalMassProperties::Mass(mass)));
+        commands.entity(blob_id).insert((Ccd::enabled(), CollisionGroups::new(Group::GROUP_2, Group::ALL)));
+        // Enable collision events so we can play wall/blob impact sounds
+        commands.entity(blob_id).insert(ActiveEvents::COLLISION_EVENTS);
+        commands.entity(blob_id).insert((Blob { id: i as u32 + 1, weight, accumulated_damage: 0.0, color }, Score { kos: 0 }, BlobBody));
+        commands.entity(blob_id).insert(BlobAI { aggression: rng.gen_range(1.2..1.6), state: AIState::Charging, timer: rng.gen_range(0.8..1.6) });
 
         // 1.5 Spawn circular visuals (child) using a 2D mesh circle
         let mesh = meshes.add(Mesh::from(Circle::new(BLOB_RADIUS)));
@@ -142,9 +143,10 @@ pub fn spawn_blobs(
                 is_super_charged: false,
             },
         )).with_children(|parent| {
-            // 3a. Visible sword blade
+            // 3a. Visible sword blade (texture-based, same size/position)
             parent.spawn(SpriteBundle {
-                sprite: Sprite { color: Color::WHITE, custom_size: Some(Vec2::new(SWORD_WIDTH, SWORD_LENGTH)), ..default() },
+                texture: asset_server.load("sprites/sword.png"),
+                sprite: Sprite { custom_size: Some(Vec2::new(SWORD_WIDTH, SWORD_LENGTH)), ..default() },
                 transform: Transform::from_xyz(0.0, BLOB_RADIUS + SWORD_LENGTH / 2.0, 0.0),
                 ..default()
             });
@@ -186,11 +188,11 @@ pub fn blob_ai_state_machine(
             match ai.state {
                 AIState::Charging => {
                     ai.state = AIState::Strafing;
-                    ai.timer = rng.gen_range(0.3..0.8);
+                    ai.timer = rng.gen_range(0.2..0.5);
                 },
                 AIState::Strafing => {
                     ai.state = AIState::Charging;
-                    ai.timer = rng.gen_range(1.0..2.5) * (1.0 / ai.aggression);
+                    ai.timer = rng.gen_range(1.5..3.0) * (1.0 / ai.aggression);
                 }
             }
         }
@@ -232,13 +234,14 @@ pub fn blob_ai_movement(
 
             match ai.state {
                 AIState::Charging => {
-                    // Always pull toward opponent strongly
+                    // Strong forward pull; add slight pre-emptive impulse to close gaps faster
                     force.force = dir_to_target * BLOB_MOVE_FORCE_CHARGE * ai.aggression;
+                    impulse.impulse += dir_to_target * 80.0;
                 },
                 AIState::Strafing => {
-                    // Orbit with forward bias so they don't stall
+                    // Orbit with stronger forward bias so they keep engaging
                     let strafe = dir_to_target.perp();
-                    let blended = (dir_to_target * 0.6 + strafe * 1.0).normalize_or_zero();
+                    let blended = (dir_to_target * 0.85 + strafe * 0.9).normalize_or_zero();
                     force.force = blended * BLOB_MOVE_FORCE_STRAFE * ai.aggression;
                 },
             }
@@ -293,6 +296,24 @@ pub fn update_damage_text(
                 let damage_factor = (blob.accumulated_damage / 200.0).clamp(0.0, 1.0);
                 text.sections[0].style.color = Color::rgb(1.0, 1.0 - damage_factor, 1.0 - damage_factor);
             }
+        }
+    }
+}
+
+// Blobs above threshold stop colliding with arena walls so they can be eliminated
+pub fn update_blob_collision_groups(
+    mut query: Query<(&Blob, &mut CollisionGroups)>,
+) {
+    for (blob, mut groups) in query.iter_mut() {
+        if blob.accumulated_damage >= ELIMINATION_DAMAGE_THRESHOLD {
+            // High-damage: do not collide with walls (only with other blobs/swords)
+            // Put into GROUP_1 which walls don't filter in their filters
+            let desired = CollisionGroups::new(Group::GROUP_1, Group::ALL);
+            if *groups != desired { *groups = desired; }
+        } else {
+            // Low-damage: collide with walls
+            let desired = CollisionGroups::new(Group::GROUP_2, Group::ALL);
+            if *groups != desired { *groups = desired; }
         }
     }
 }
