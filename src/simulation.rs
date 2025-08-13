@@ -6,7 +6,7 @@ use rand::Rng;
 use crate::{
     ARENA_WIDTH, ARENA_HEIGHT, BLOB_RADIUS, SWORD_LENGTH, SWORD_WIDTH,
     Blob, BlobBody, Sword, SwordSensor, BlobAI, AIState, MatchIntensity, MatchState,
-    Score, KillZone, DamageText, BlobVisuals, ArenaWall, BlobClass, ClassSpawnConfig
+    Score, KillZone, DamageText, BlobVisuals, ArenaWall, BlobClass, ClassSpawnConfig, AutoSpawnConfig, AutoSpawnState
 };
 use crate::SpawnBlobRequest;
  
@@ -313,6 +313,42 @@ pub fn update_intensity_system(mut intensity: ResMut<MatchIntensity>, time: Res<
     }
 }
 
+// Periodically auto-spawn blobs to keep population near a target
+pub fn auto_spawn_system(
+    time: Res<Time>,
+    config: Res<AutoSpawnConfig>,
+    mut state: ResMut<AutoSpawnState>,
+    mut spawn_events: EventWriter<SpawnBlobRequest>,
+    blobs: Query<(), With<BlobBody>>,
+) {
+    state.accumulator += time.delta_seconds();
+    if state.accumulator < config.interval_seconds { return; }
+    state.accumulator = 0.0;
+
+    let current = blobs.iter().count() as u32;
+    if current >= config.target_count { return; }
+
+    // Spawn up to (target - current), but at least enough to reach min_count
+    let mut needed = config.target_count.saturating_sub(current);
+    if current < config.min_count { needed = (config.min_count - current).max(needed); }
+    needed = needed.min(3); // throttle bursts
+
+    let mut rng = rand::thread_rng();
+    for _ in 0..needed {
+        let roll: f32 = rng.gen();
+        let class = if roll < config.skirmisher_prob {
+            BlobClass::Skirmisher
+        } else if roll < config.skirmisher_prob + config.bruiser_prob {
+            BlobClass::Bruiser
+        } else {
+            BlobClass::Standard
+        };
+        let x = rng.gen_range(-ARENA_WIDTH / 3.0..ARENA_WIDTH / 3.0);
+        let y = rng.gen_range(-ARENA_HEIGHT / 3.0..ARENA_HEIGHT / 3.0);
+        spawn_events.send(SpawnBlobRequest { class, position: Vec2::new(x, y), name: None });
+    }
+}
+
 pub fn update_damage_text(
     blob_query: Query<(&Blob, &Children)>,
     mut text_query: Query<&mut Text, With<DamageText>>,
@@ -390,7 +426,7 @@ pub fn handle_spawn_requests(
         )).with_children(|parent| {
             parent.spawn(SpriteBundle {
                 texture: asset_server.load("sprites/sword.png"),
-                sprite: Sprite { custom_size: Some(Vec2::new(SWORD_WIDTH, SWORD_LENGTH)), ..default() },
+                sprite: Sprite { custom_size: Some(Vec2::new(sword_width, sword_length)), ..default() },
                 transform: Transform::from_xyz(0.0, blob_radius + sword_length / 2.0, 0.0),
                 ..default()
             });

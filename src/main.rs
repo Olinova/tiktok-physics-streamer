@@ -38,8 +38,25 @@ pub struct ClassSpawnConfig {
     pub skirmisher: u32,
 }
 impl Default for ClassSpawnConfig {
-    fn default() -> Self { Self { standard: 0, bruiser: 6, skirmisher: 6 } }
+    fn default() -> Self { Self { standard: 6, bruiser: 2, skirmisher: 2 } }
 }
+
+#[derive(Resource)]
+pub struct AutoSpawnConfig {
+    pub min_count: u32,
+    pub target_count: u32,
+    pub interval_seconds: f32,
+    pub skirmisher_prob: f32,
+    pub bruiser_prob: f32,
+}
+impl Default for AutoSpawnConfig {
+    fn default() -> Self {
+        Self { min_count: 5, target_count: 10, interval_seconds: 2.5, skirmisher_prob: 0.2, bruiser_prob: 0.2 }
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct AutoSpawnState { pub accumulator: f32 }
 
 // --- Events ---
 #[derive(Event)]
@@ -195,6 +212,8 @@ fn main() {
         .init_resource::<effects::Screenshake>()
         .init_resource::<MatchState>()
         .init_resource::<ClassSpawnConfig>()
+        .init_resource::<AutoSpawnConfig>()
+        .init_resource::<AutoSpawnState>()
         .add_event::<KnockOutEvent>()
         .add_event::<SpawnParticlesEvent>()
         .add_event::<SpawnBlobRequest>()
@@ -217,6 +236,7 @@ fn main() {
             simulation::update_sword_visuals,
             simulation::update_damage_text,
             simulation::handle_spawn_requests,
+            simulation::auto_spawn_system,
             effects::apply_screenshake,
             effects::apply_squash_and_stretch,
             effects::handle_particle_spawns,
