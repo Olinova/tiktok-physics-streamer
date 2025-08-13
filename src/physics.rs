@@ -189,8 +189,11 @@ fn handle_sword_hit(
     commands.entity(blob_body).insert(HitCooldown { timer: HIT_COOLDOWN_DURATION });
 
 
-    // 8. Trigger feedback (no hit stop for now)
-    hit_stop.frames_remaining = 0;
+    // 8. Trigger feedback — enable brief hit stop on CRITICAL hits
+    if is_critical {
+        let frames = rand::thread_rng().gen_range(2..=4);
+        hit_stop.frames_remaining = frames;
+    }
 
     let shake_intensity = (knockback_force / 3000.0).clamp(0.05, 0.35);
     screenshake.add_trauma(shake_intensity);
@@ -295,8 +298,9 @@ fn handle_parry(
         });
     }
 
-    // Overwhelming Feedback (no freeze)
-    hit_stop.frames_remaining = 0;
+    // Overwhelming Feedback — enable brief hit stop on successful parry
+    let frames = rand::thread_rng().gen_range(2..=4);
+    hit_stop.frames_remaining = frames;
     intensity.meter += PARRY_INTENSITY_BOOST;
     screenshake.add_trauma(0.9);
 

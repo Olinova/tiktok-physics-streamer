@@ -127,7 +127,7 @@ pub struct SoundAssets {
 
 fn load_sound_assets(mut commands: Commands, asset_server: Res<AssetServer>) {
     let mut slime_impacts = Vec::new();
-    for i in 1..=12 {
+    for i in 1..=9 {
         let path = format!("sounds/impact/slimeimpact{}.wav", i);
         slime_impacts.push(asset_server.load(path));
     }
@@ -201,6 +201,7 @@ fn main() {
             physics::manage_hit_stop,
             
             (
+                simulation::conduct_sword_spins,
                 simulation::rotate_swords,
                 simulation::blob_ai_state_machine,
                 simulation::blob_ai_movement,

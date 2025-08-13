@@ -300,6 +300,109 @@ pub fn update_damage_text(
     }
 }
 
+// Subtly modulate sword spin speeds to encourage parries and clean hits
+pub fn conduct_sword_spins(
+    mut param_set: bevy::ecs::system::ParamSet<(
+        Query<(Entity, &Sword, &GlobalTransform, &Parent)>,
+        Query<&mut Sword>,
+    )>,
+    blob_tf_q: Query<&GlobalTransform, With<BlobBody>>,
+) {
+    // Collect snapshot of sword rotators
+    struct RotInfo { entity: Entity, blob: Entity, pos: Vec2, tip: Vec2, dir: Vec2, speed: f32 }
+    let mut infos: Vec<RotInfo> = Vec::new();
+    let _reach = BLOB_RADIUS + SWORD_LENGTH * 0.5; // approximate midpoint reach
+    let rot_q_read = param_set.p0();
+    for (entity, sword, gtf, parent) in rot_q_read.iter() {
+        if let Ok(blob_gt) = blob_tf_q.get(parent.get()) {
+            let rot_pos = gtf.translation().truncate();
+            // Tip is local offset along +Y transformed to world
+            let tip_world = gtf.transform_point(Vec3::new(0.0, BLOB_RADIUS + SWORD_LENGTH * 0.5, 0.0)).truncate();
+            let dir = (tip_world - rot_pos).normalize_or_zero();
+            infos.push(RotInfo { entity, blob: parent.get(), pos: blob_gt.translation().truncate(), tip: tip_world, dir, speed: sword.spin_speed });
+        }
+    }
+
+    if infos.len() < 2 { return; }
+
+    // Desired adjustments per rotator
+    use std::collections::HashMap;
+    let mut desired: HashMap<Entity, f32> = HashMap::new();
+
+    // Parameters
+    let parry_dist = (SWORD_WIDTH * 1.5).max(15.0);
+    let engage_dist = BLOB_RADIUS * 2.0 + SWORD_LENGTH * 0.8; // close enough to hit
+    let max_speed = 12.0;
+    let min_speed = 3.0;
+    let blend = 0.12; // smoothing factor for subtlety
+
+    for i in 0..infos.len() {
+        for j in (i + 1)..infos.len() {
+            let a = &infos[i];
+            let b = &infos[j];
+            if a.blob == b.blob { continue; }
+
+            let blobs_dist = a.pos.distance(b.pos);
+            let tips_dist = a.tip.distance(b.tip);
+            let dir_dot = a.dir.dot(b.dir);
+
+            // Encourage parry when swords are close and opposed
+            if tips_dist < parry_dist && dir_dot < -0.5 && blobs_dist < engage_dist {
+                let target_mag = 9.0;
+                let da = a.speed.signum().max(0.0) * target_mag + a.speed.min(0.0) * -target_mag; // keep sign, set magnitude
+                let db = b.speed.signum().max(0.0) * target_mag + b.speed.min(0.0) * -target_mag;
+                desired.entry(a.entity).and_modify(|s| *s = *s * (1.0 - blend) + da * blend).or_insert(a.speed * (1.0 - blend) + da * blend);
+                desired.entry(b.entity).and_modify(|s| *s = *s * (1.0 - blend) + db * blend).or_insert(b.speed * (1.0 - blend) + db * blend);
+                continue;
+            }
+
+            // Encourage clean hit timing for A onto B
+            if blobs_dist < engage_dist {
+                let to_b = (b.pos - a.pos).normalize_or_zero();
+                let align = a.dir.dot(to_b); // 1 means pointing at target
+                if align > 0.6 {
+                    let boost = (align - 0.6) * 6.0; // up to +2.4
+                    let target = (a.speed.signum() * (a.speed.abs() + boost)).clamp(-max_speed, max_speed);
+                    desired.entry(a.entity).and_modify(|s| *s = *s * (1.0 - blend) + target * blend).or_insert(a.speed * (1.0 - blend) + target * blend);
+                } else if align < -0.2 {
+                    // Slow slightly when pointing away
+                    let damp = (-(align + 0.2)).min(0.8) * 0.5; // up to -0.4
+                    let target = (a.speed.signum() * (a.speed.abs() - damp)).clamp(-max_speed, max_speed);
+                    desired.entry(a.entity).and_modify(|s| *s = *s * (1.0 - blend) + target * blend).or_insert(a.speed * (1.0 - blend) + target * blend);
+                }
+
+                // Mirror effect for B onto A
+                let to_a = (a.pos - b.pos).normalize_or_zero();
+                let align_b = b.dir.dot(to_a);
+                if align_b > 0.6 {
+                    let boost = (align_b - 0.6) * 6.0;
+                    let target = (b.speed.signum() * (b.speed.abs() + boost)).clamp(-max_speed, max_speed);
+                    desired.entry(b.entity).and_modify(|s| *s = *s * (1.0 - blend) + target * blend).or_insert(b.speed * (1.0 - blend) + target * blend);
+                } else if align_b < -0.2 {
+                    let damp = (-(align_b + 0.2)).min(0.8) * 0.5;
+                    let target = (b.speed.signum() * (b.speed.abs() - damp)).clamp(-max_speed, max_speed);
+                    desired.entry(b.entity).and_modify(|s| *s = *s * (1.0 - blend) + target * blend).or_insert(b.speed * (1.0 - blend) + target * blend);
+                }
+            }
+        }
+    }
+
+    // Apply
+    let mut rot_q_write = param_set.p1();
+    for (entity, target_speed) in desired.into_iter() {
+        if let Ok(mut sword) = rot_q_write.get_mut(entity) {
+            let clamped = target_speed.clamp(-max_speed, max_speed);
+            let min_applied = if clamped.abs() < min_speed { min_speed * clamped.signum().max(0.0).min(1.0) } else { clamped };
+            // Avoid zeroing out; keep prior sign if min applied would be zero
+            sword.spin_speed = if min_applied.abs() < min_speed && clamped != 0.0 {
+                min_speed * clamped.signum()
+            } else {
+                clamped
+            };
+        }
+    }
+}
+
 // Blobs above threshold stop colliding with arena walls so they can be eliminated
 pub fn update_blob_collision_groups(
     mut query: Query<(&Blob, &mut CollisionGroups)>,
